@@ -120,6 +120,7 @@ import {
   listParcelsForShipment,
   listGoodsInvoicesWithoutParcel,
   markOverdueParcelsLost,
+  receiveParcelsOfRebilledInvoices,
   setParcelStatus,
   listParcelPhotos,
   deleteParcelPhoto,
@@ -158,6 +159,8 @@ import {
   createShipmentFromInvoices,
   addInvoicesToShipment,
   removeInvoiceFromShipment,
+  removeParcelFromShipment,
+  attachLateInvoicesToShipments,
   confirmShipment,
   unlockShipment,
   confirmedMessage,
@@ -616,6 +619,8 @@ export function createServerApp(): Express {
         timeBudgetMs: ODOO_SYNC_TIME_BUDGET_MS,
       });
       await resolvePendingAmazonParcels('cron');
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       console.log('[DIGI Cron]', JSON.stringify(result));
       return res.json({ success: true, duration_ms: Date.now() - startedAt, ...result, parcel_losses: parcelLosses });
     } catch (err: any) {
@@ -1942,6 +1947,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
     try {
       const id = await createDigiInvoice(value, 'manual', req.user.email);
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: id,
@@ -2016,6 +2023,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
     try {
       const { created, duplicates } = await importDigiInvoices(valid, req.user.email);
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: '*',
@@ -2174,6 +2183,7 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
           carrier: text(body.carrier, 100),
           remarks: text(body.remarks, 2000),
           invoice_ids: body.invoice_ids,
+          parcel_ids: isUuidList(body.parcel_ids) ? body.parcel_ids : [],
           force: body.force === true,
           mixed_dates: body.mixed_dates === true,
           internal_ref: text(body.internal_ref, 30),
@@ -2190,14 +2200,20 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
   });
 
   app.post('/api/shipments/:id/invoices', requireRole('SUPPLY_CHAIN'), async (req: any, res) => {
-    if (!isUuidList(req.body?.invoice_ids)) return res.status(400).json({ success: false, error: 'Sélectionnez les factures.' });
+    // Invoices, and/or parcels received without invoice
+    const invoiceIds = Array.isArray(req.body?.invoice_ids) && req.body.invoice_ids.length === 0 ? [] : req.body?.invoice_ids;
+    const parcelIds = isUuidList(req.body?.parcel_ids) ? req.body.parcel_ids : [];
+    if (!(invoiceIds.length === 0 && parcelIds.length > 0) && !isUuidList(invoiceIds)) {
+      return res.status(400).json({ success: false, error: 'Sélectionnez les factures.' });
+    }
     try {
       const outcome = await addInvoicesToShipment(
         req.params.id,
-        req.body.invoice_ids,
+        invoiceIds,
         req.body?.force === true,
         req.user,
-        req.body?.mixed_dates === true
+        req.body?.mixed_dates === true,
+        parcelIds
       );
       return res.json({ success: true, ...outcome });
     } catch (err: any) {
@@ -2212,6 +2228,16 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
       return res.json({ success: true, shipment });
     } catch (err: any) {
       return sendGroupingError(res, err, 'Impossible de retirer la facture');
+    }
+  });
+
+  app.delete('/api/shipments/:id/parcels/:parcelId', requireRole('SUPPLY_CHAIN'), async (req: any, res) => {
+    if (!UUID_RE.test(req.params.parcelId)) return res.status(404).json({ success: false, error: 'Colis introuvable' });
+    try {
+      const shipment = await removeParcelFromShipment(req.params.id, req.params.parcelId, req.user);
+      return res.json({ success: true, shipment });
+    } catch (err: any) {
+      return sendGroupingError(res, err, 'Impossible de retirer le colis');
     }
   });
 
@@ -2251,6 +2277,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
         return res.status(404).json({ success: false, error: 'Facture introuvable' });
       }
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: req.params.id,
@@ -2295,6 +2323,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
     try {
       const id = await createDirectInvoice(value, req.user.email, validated);
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: id,
@@ -2326,6 +2356,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
       if (await refuseIfConfirmed([req.params.id], res)) return;
       await updateDirectInvoice(req.params.id, value, req.user.email, req.user.role === 'SUPPLY_CHAIN');
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: req.params.id,
@@ -2524,6 +2556,9 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
     try {
       // Parcels not confirmed in time become "lost" (alert, claim to the supplier)
       const settings = await getTrackingSettings();
+      // Invoice already re-billed: its parcels did reach the hub (not lost)
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       const markedLost = await markOverdueParcelsLost(settings);
       if (markedLost > 0) {
         await writeAuditLog({
@@ -3563,6 +3598,8 @@ Analyse le lot d'expéditions transmis et produit une synthèse stratégique op�
         timeBudgetMs: ODOO_SYNC_TIME_BUDGET_MS,
       });
       await resolvePendingAmazonParcels(req.user.email);
+      await attachLateInvoicesToShipments();
+      await receiveParcelsOfRebilledInvoices();
       await writeAuditLog({
         entityType: 'DIGI_INVOICE',
         entityId: '*',

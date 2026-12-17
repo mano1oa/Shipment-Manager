@@ -4,10 +4,12 @@ import {
   listParcels,
   markLossesNotified,
   markOverdueParcelsLost,
+  receiveParcelsOfRebilledInvoices,
   markPartialNotified,
 } from '../db/parcels.js';
 import type { LostParcelToNotify, ParcelRecord } from '../db/parcels.js';
 import { formatDate } from '../lib/dateFormat.js';
+import { attachLateInvoicesToShipments } from './digiShipments.js';
 import { isPartialOverdue } from '../lib/parcelBoxes.js';
 import { sendChatMessage } from './googleChat.js';
 
@@ -57,6 +59,9 @@ export async function runParcelLossCheck(): Promise<{
   chat_error: string | null;
 }> {
   const settings = await getTrackingSettings();
+  // Invoice already re-billed: its parcels did reach the hub (not lost)
+  await attachLateInvoicesToShipments();
+  await receiveParcelsOfRebilledInvoices();
   const markedLost = await markOverdueParcelsLost(settings);
   const toNotify = await listLostParcelsToNotify();
   const today = new Date().toISOString().slice(0, 10);

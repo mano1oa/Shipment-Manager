@@ -48,6 +48,10 @@ export interface ReceivedArticle {
   invoice_id: string;
   invoice_ref: string | null;
   supplier: string | null;
+  /** Amazon order number of the invoice. */
+  amazon_order_ref: string | null;
+  /** Tracking numbers of the invoice's parcels. */
+  tracking_numbers: string[];
   position: number;
   name: string;
   quantity: number | null;
@@ -66,6 +70,10 @@ export async function listReceivedArticles(shipmentId?: string): Promise<Receive
     `SELECT s.id AS shipment_id, s.ref_fa_digi_nxt, s.internal_ref, s.mode AS shipment_mode, s.global_status AS shipment_global_status,
        s.confirmed_at, s.orly_scan_date, s.mada_receipt_date,
        i.id AS invoice_id, COALESCE(i.ref, i.odoo_move_name) AS invoice_ref, i.supplier_name, i.amazon_order_ref,
+       ARRAY(
+         SELECT DISTINCT p.tracking_number FROM parcel_invoices pi JOIN parcels p ON p.id = pi.parcel_id
+         WHERE pi.invoice_id = i.id AND TRIM(COALESCE(p.tracking_number, '')) <> '' ORDER BY p.tracking_number
+       ) AS tracking_numbers,
        l.position, l.name, l.quantity, r.quantity_received, r.updated_by_email, r.updated_at
      FROM shipments s
      JOIN digi_invoices i ON i.shipment_id = s.id
@@ -87,6 +95,8 @@ export async function listReceivedArticles(shipmentId?: string): Promise<Receive
     invoice_id: r.invoice_id,
     invoice_ref: r.invoice_ref ?? null,
     supplier: trackingSupplierName(r.supplier_name, r.amazon_order_ref),
+    amazon_order_ref: r.amazon_order_ref || null,
+    tracking_numbers: r.tracking_numbers || [],
     position: Number(r.position),
     name: r.name,
     quantity: toNumber(r.quantity),

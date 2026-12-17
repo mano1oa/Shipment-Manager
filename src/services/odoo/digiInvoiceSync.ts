@@ -3,7 +3,6 @@ import {
   deleteOdooInvoices,
   recordOdooSyncRun,
   getOdooWriteDates,
-  markMissingOdooInvoices,
   upsertOdooInvoice,
   OdooInvoiceInput,
 } from '../../db/digiInvoices.js';
@@ -103,7 +102,7 @@ function toInvoice(move: MirrorInvoice): OdooInvoiceInput {
 export async function syncDigiInvoicesFromOdoo(options: { timeBudgetMs: number }): Promise<DigiOdooSyncResult> {
   const startedAt = Date.now();
 
-  // 1. Every invoice of the perimeter with its state and last change (light call).
+  // 1. Invoices created in the last SYNC_WINDOW_DAYS days, with state and last change (light call).
   // Cancelled ones are listed too, to remove those synced before.
   const all = await fetchInvoiceIndex();
   const listed = all.filter((m) => m.state !== 'cancel');
@@ -150,8 +149,8 @@ export async function syncDigiInvoicesFromOdoo(options: { timeBudgetMs: number }
     }
   }
 
-  // 3. Flag invoices no longer returned by the mirror
-  result.missing = await markMissingOdooInvoices(listed.map((m) => m.odoo_move_id));
+  // 3. No "missing from Odoo" flag: the index only covers the last
+  // SYNC_WINDOW_DAYS days, so older invoices are absent without being deleted.
 
   return result;
 }

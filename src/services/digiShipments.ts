@@ -8,7 +8,12 @@ import {
 import { assignInvoiceToShipment, getDigiInvoice, listDigiInvoicesForShipment } from '../db/digiInvoices.js';
 import type { DigiInvoiceRecord } from '../db/digiInvoices.js';
 import { writeAuditLog, AuditActor } from '../db/audit.js';
-import { listParcelsForShipment, receptionDates } from '../db/parcels.js';
+import {
+  listLateInvoicesOfLooseParcels,
+  listParcelsForShipment,
+  receptionDates,
+  setParcelsWithoutInvoiceShipment,
+} from '../db/parcels.js';
 import { shipmentChatMessage } from '../lib/shipmentChatMessage.js';
 import { ContainerType, INTERNAL_REF_PATTERN, Shipment, TrackingHistoryStep, shipmentLabel } from '../types.js';
 import { sendChatMessage } from './googleChat.js';
@@ -126,6 +131,20 @@ async function attachInvoices(shipmentId: string, invoices: DigiInvoiceRecord[])
   return emptied;
 }
 
+const hubOf = (mode: 'Air' | 'Sea') => (mode === 'Air' ? 'ORLY' : 'ROUEN');
+
+/** Parcels without invoice for the shipment (checks only when apply is false); throws a grouping error. */
+async function attachParcelsWithoutInvoice(shipmentId: string | null, parcelIds: string[], mode: 'Air' | 'Sea', apply = true) {
+  try {
+    return await setParcelsWithoutInvoiceShipment(Array.from(new Set(parcelIds)), shipmentId ?? '__new__', hubOf(mode), apply);
+  } catch (err: any) {
+    throw new ShipmentGroupingError(err?.message || 'Colis sans facture refusé.', 409);
+  }
+}
+
+const parcelsLabel = (list: { tracking_number: string | null }[]) =>
+  list.map((p) => p.tracking_number || 'sans n°').join(', ');
+
 /** Supplier label and invoice refs of the shipment, from its invoices. */
 async function summarize(shipmentId: string): Promise<{ supplier: string; invoice_no: string }> {
   const invoices = await listDigiInvoicesForShipment(shipmentId);
@@ -187,6 +206,8 @@ export interface NewGroupedShipment {
   carrier: string;
   remarks: string;
   invoice_ids: string[];
+  /** Parcels received without invoice, put in the shipment with the invoices. */
+  parcel_ids?: string[];
   force: boolean;
   /** Air: parcels received at Orly on several dates, confirmed. */
   mixed_dates: boolean;
@@ -227,6 +248,8 @@ export async function createShipmentFromInvoices(
   const containerType = sea ? input.container_type : '';
 
   const { invoices, notReceived } = await checkInvoices(input.invoice_ids, null, input.force);
+  const parcelIds = input.parcel_ids || [];
+  await attachParcelsWithoutInvoice(null, parcelIds, input.mode, false);
   const id = await newShipmentId();
   const today = new Date().toISOString().slice(0, 10);
   const hub = input.mode === 'Air' ? 'Orly' : 'Rouen';
@@ -282,6 +305,15 @@ export async function createShipmentFromInvoices(
   };
   await upsertShipmentInNeon(shipment);
   const emptied = await attachInvoices(id, invoices);
+  const looseParcels = await attachParcelsWithoutInvoice(id, parcelIds, input.mode);
+  if (looseParcels.length > 0) {
+    history.push({
+      date: now(),
+      location: hub,
+      status: 'Colis sans facture ajoutés',
+      details: `${parcelsLabel(looseParcels)} (par ${actor.email})`,
+    });
+  }
   const summary = await summarize(id);
   const saved = await upsertShipmentInNeon({ ...shipment, ...summary });
 
@@ -295,6 +327,7 @@ export async function createShipmentFromInvoices(
       internal_ref: internalRef,
       mode: input.mode,
       invoice_ids: invoices.map((i) => i.id),
+      parcel_ids: looseParcels.map((p) => p.id),
       exception_invoice_ids: notReceived.map((n) => n.id),
       emptied_shipments: emptied,
     },
@@ -307,13 +340,19 @@ export async function addInvoicesToShipment(
   invoiceIds: string[],
   force: boolean,
   actor: AuditActor,
-  mixedDates = false
+  mixedDates = false,
+  parcelIds: string[] = []
 ): Promise<{ shipment: Shipment; emptied: string[] }> {
   const shipment = await getShipmentByIdFromNeon(shipmentId);
   if (!shipment) throw new ShipmentGroupingError('Expédition introuvable.', 404);
   assertNotConfirmed(shipment);
-  const { invoices, notReceived } = await checkInvoices(invoiceIds, shipmentId, force);
-  if (shipment.mode === 'Air') {
+  // Parcels without invoice alone: no invoice to check
+  const { invoices, notReceived } =
+    invoiceIds.length === 0 && parcelIds.length > 0
+      ? { invoices: [] as DigiInvoiceRecord[], notReceived: [] as NotReceivedInvoice[] }
+      : await checkInvoices(invoiceIds, shipmentId, force);
+  await attachParcelsWithoutInvoice(shipmentId, parcelIds, shipment.mode === 'Sea' ? 'Sea' : 'Air', false);
+  if (shipment.mode === 'Air' && invoices.length > 0) {
     const dates = await receptionDates(invoices.map((i) => i.id));
     checkSameReceptionDate(
       Array.from(new Set([...(shipment.orly_scan_date ? [shipment.orly_scan_date] : []), ...dates])).sort(),
@@ -321,14 +360,15 @@ export async function addInvoicesToShipment(
     );
   }
   const emptied = await attachInvoices(shipmentId, invoices);
+  const looseParcels = await attachParcelsWithoutInvoice(shipmentId, parcelIds, shipment.mode === 'Sea' ? 'Sea' : 'Air');
   const history = [
     ...(shipment.history || []),
-    {
-      date: now(),
-      location: '',
-      status: 'Factures ajoutées',
-      details: `${invoices.map(label).join(', ')} (par ${actor.email})`,
-    },
+    ...(invoices.length > 0
+      ? [{ date: now(), location: '', status: 'Factures ajoutées', details: `${invoices.map(label).join(', ')} (par ${actor.email})` }]
+      : []),
+    ...(looseParcels.length > 0
+      ? [{ date: now(), location: '', status: 'Colis sans facture ajoutés', details: `${parcelsLabel(looseParcels)} (par ${actor.email})` }]
+      : []),
     ...(notReceived.length > 0 ? [exceptionStep(notReceived, actor)] : []),
   ];
   const saved = await upsertShipmentInNeon({ ...shipment, ...(await summarize(shipmentId)), history });
@@ -337,7 +377,12 @@ export async function addInvoicesToShipment(
     entityId: shipmentId,
     action: 'ADD_INVOICES_TO_SHIPMENT',
     actor,
-    details: { invoice_ids: invoices.map((i) => i.id), exception_invoice_ids: notReceived.map((n) => n.id), emptied_shipments: emptied },
+    details: {
+      invoice_ids: invoices.map((i) => i.id),
+      parcel_ids: looseParcels.map((p) => p.id),
+      exception_invoice_ids: notReceived.map((n) => n.id),
+      emptied_shipments: emptied,
+    },
   });
   return { shipment: saved, emptied };
 }
@@ -362,6 +407,91 @@ export async function removeInvoiceFromShipment(shipmentId: string, invoiceId: s
     details: { invoice_id: invoiceId, ref: inv.ref },
   });
   return saved;
+}
+
+/** Takes a parcel received without invoice out of the shipment. */
+export async function removeParcelFromShipment(shipmentId: string, parcelId: string, actor: AuditActor): Promise<Shipment> {
+  const shipment = await getShipmentByIdFromNeon(shipmentId);
+  if (!shipment) throw new ShipmentGroupingError('Expédition introuvable.', 404);
+  assertNotConfirmed(shipment);
+  const inShipment = (await listParcelsForShipment(shipmentId)).find((p) => p.id === parcelId && p.invoices.length === 0);
+  if (!inShipment) throw new ShipmentGroupingError('Ce colis sans facture n\'est pas dans l\'expédition.', 404);
+  await setParcelsWithoutInvoiceShipment([parcelId], null, null);
+  const history = [
+    ...(shipment.history || []),
+    { date: now(), location: '', status: 'Colis sans facture retiré', details: `${inShipment.tracking_number || 'sans n°'} (par ${actor.email})` },
+  ];
+  const saved = await upsertShipmentInNeon({ ...shipment, history });
+  await writeAuditLog({
+    entityType: 'SHIPMENT',
+    entityId: shipmentId,
+    action: 'REMOVE_PARCEL_FROM_SHIPMENT',
+    actor,
+    details: { parcel_id: parcelId, tracking_number: inShipment.tracking_number },
+  });
+  return saved;
+}
+
+/**
+ * The invoice of a parcel sent without invoice arrived: it joins the parcel's
+ * shipment by itself, confirmed or not (no unlock needed). A confirmed
+ * shipment gets a Google Chat message, its memo being already sent.
+ * Returns the invoices added.
+ */
+export async function attachLateInvoicesToShipments(): Promise<number> {
+  const late = await listLateInvoicesOfLooseParcels();
+  if (late.length === 0) return 0;
+  const byShipment = new Map<string, typeof late>();
+  late.forEach((l) => byShipment.set(l.shipment_id, [...(byShipment.get(l.shipment_id) || []), l]));
+  const actor: AuditActor = { id: 'system', email: 'alerte-automatique', role: 'SYSTEM' };
+  let added = 0;
+
+  for (const [shipmentId, list] of Array.from(byShipment.entries())) {
+    const shipment = await getShipmentByIdFromNeon(shipmentId);
+    if (!shipment) continue;
+    const invoiceIds = Array.from(new Set(list.filter((l) => !l.already_in).map((l) => l.invoice_id)));
+    for (const id of invoiceIds) await assignInvoiceToShipment(id, shipmentId);
+    // The parcel now follows its invoice
+    await setParcelsWithoutInvoiceShipment(Array.from(new Set(list.map((l) => l.parcel_id))), null, null);
+    if (invoiceIds.length === 0) continue;
+    added += invoiceIds.length;
+
+    const invoices = (await listDigiInvoicesForShipment(shipmentId)).filter((i) => invoiceIds.includes(i.id));
+    const lines = invoices.map((inv) => {
+      const numbers = list.filter((l) => l.invoice_id === inv.id).map((l) => l.tracking_number || 'sans n°');
+      return [inv.supplier_display, Array.from(new Set(numbers)).join(', '), inv.amazon_order_ref, label(inv)]
+        .map((p) => (p || '').trim())
+        .filter(Boolean)
+        .join(' - ');
+    });
+    let chatError: string | null = null;
+    if (shipment.confirmed_at) {
+      chatError = await postToGoogleChat(
+        `Pour mémo, facture arrivée pour des colis déjà envoyés sans facture (expédition ${shipmentLabel(shipment)}) :\n` +
+          lines.map((l) => `• ${l}`).join('\n')
+      );
+    }
+    const history = [
+      ...(shipment.history || []),
+      {
+        date: now(),
+        location: '',
+        status: 'Facture arrivée ajoutée',
+        details:
+          `${lines.join(' ; ')} (automatique : colis déjà dans l'expédition)` +
+          (shipment.confirmed_at ? (chatError ? ` — message Google Chat non envoyé : ${chatError}` : ' — message Google Chat envoyé') : ''),
+      },
+    ];
+    await upsertShipmentInNeon({ ...shipment, ...(await summarize(shipmentId)), history });
+    await writeAuditLog({
+      entityType: 'SHIPMENT',
+      entityId: shipmentId,
+      action: 'ATTACH_LATE_INVOICES',
+      actor,
+      details: { invoice_ids: invoiceIds, chat_sent: shipment.confirmed_at ? !chatError : null, chat_error: chatError },
+    });
+  }
+  return added;
 }
 
 export interface ConfirmationOutcome {
@@ -389,7 +519,7 @@ export async function confirmationMessage(shipment: Shipment): Promise<string> {
   return shipmentChatMessage(
     date,
     invoices.map((i) => ({ id: i.id, ref: label(i), supplier: i.supplier_display, amazon_order_ref: i.amazon_order_ref })),
-    parcels.map((p) => ({ tracking_number: p.tracking_number, invoice_ids: p.invoices.map((i) => i.id) })),
+    parcels.map((p) => ({ tracking_number: p.tracking_number, supplier: p.supplier_name, invoice_ids: p.invoices.map((i) => i.id) })),
     process.env.ODOO_DEST_PARTNER_NAME?.trim() || 'NextHope'
   );
 }

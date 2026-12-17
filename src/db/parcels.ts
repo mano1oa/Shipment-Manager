@@ -107,6 +107,8 @@ const SELECT_PARCELS = `
         JOIN shipments s ON s.id = i.shipment_id
         WHERE pi.parcel_id = p.id
       ),
+      CASE WHEN EXISTS (SELECT 1 FROM shipments s WHERE s.id = p.shipment_id)
+        THEN ARRAY[p.shipment_id] END,
       CASE WHEN EXISTS (SELECT 1 FROM shipments s WHERE s.id = p.legacy_shipment_id)
         THEN ARRAY[p.legacy_shipment_id] ELSE '{}'::varchar[] END
     ) AS shipment_ids,
@@ -911,6 +913,40 @@ export async function markOverdueParcelsLost(settings: TrackingSettings): Promis
   return rows.length;
 }
 
+/**
+ * Invoice already re-billed by DIGI (sale invoice "Facture vente" known): its
+ * parcels did reach the hub. Those still "to receive" or "lost" become
+ * "received" today. Returns the parcels changed.
+ */
+export async function receiveParcelsOfRebilledInvoices(): Promise<number> {
+  await ensureDigiInvoicesSchema();
+  const sql = getDb();
+  const rows = await sql`
+    SELECT p.id, p.status, p.tracking_number,
+      (SELECT MIN(TRIM(i.sale_move_ref)) FROM parcel_invoices pi JOIN digi_invoices i ON i.id = pi.invoice_id
+        WHERE pi.parcel_id = p.id AND TRIM(COALESCE(i.sale_move_ref, '')) <> '' AND i.refunded_at IS NULL) AS sale_move_ref
+    FROM parcels p
+    WHERE p.status IN ('to_receive', 'lost')
+      AND EXISTS (
+        SELECT 1 FROM parcel_invoices pi JOIN digi_invoices i ON i.id = pi.invoice_id
+        WHERE pi.parcel_id = p.id AND TRIM(COALESCE(i.sale_move_ref, '')) <> '' AND i.refunded_at IS NULL
+      )
+  `;
+  for (const row of rows) {
+    await setParcelStatus(row.id as string, 'received', null, SYSTEM_ACTOR.email);
+    await writeAuditLog({
+      entityType: 'PARCEL',
+      entityId: row.id as string,
+      action: 'AUTO_RECEIVE_REBILLED_PARCEL',
+      actor: SYSTEM_ACTOR,
+      details: { from: row.status, to: 'received', sale_move_ref: row.sale_move_ref, tracking_number: row.tracking_number ?? null },
+    });
+  }
+  return rows.length;
+}
+
+const SYSTEM_ACTOR = { id: 'system', email: 'alerte-automatique', role: 'SYSTEM' };
+
 export interface LostParcelToNotify {
   id: string;
   tracking_number: string | null;
@@ -1030,7 +1066,77 @@ export async function listGoodsInvoicesWithoutParcel(): Promise<InvoiceWithoutPa
   }));
 }
 
-/** Parcels of the invoices of a shipment (arrival check in Madagascar). */
+/**
+ * Puts parcels received without invoice in a shipment (null takes them out).
+ * Throws a message when one cannot go: unknown, has an invoice, not received
+ * at this hub, or already in another shipment.
+ */
+export async function setParcelsWithoutInvoiceShipment(
+  parcelIds: string[],
+  shipmentId: string | null,
+  destination: ParcelDestination | null,
+  /** false: checks only (before creating the shipment). */
+  apply = true
+): Promise<{ id: string; tracking_number: string | null }[]> {
+  if (parcelIds.length === 0) return [];
+  await ensureDigiInvoicesSchema();
+  const sql = getDb();
+  const rows = await sql`
+    SELECT p.id, p.tracking_number, p.status, p.destination, p.shipment_id,
+      EXISTS (SELECT 1 FROM parcel_invoices pi WHERE pi.parcel_id = p.id) AS has_invoice,
+      EXISTS (SELECT 1 FROM shipments s WHERE s.id = p.shipment_id) AS in_shipment
+    FROM parcels p WHERE p.id = ANY(${parcelIds}::uuid[])
+  `;
+  if (rows.length !== new Set(parcelIds).size) throw new Error('Colis introuvable.');
+  if (shipmentId) {
+    for (const r of rows) {
+      const name = `Colis ${r.tracking_number || 'sans n°'}`;
+      if (r.has_invoice) throw new Error(`${name} : il a une facture, il suit l'expédition de sa facture.`);
+      if (r.status !== 'received') throw new Error(`${name} : il n'est pas confirmé reçu.`);
+      if (destination && r.destination !== destination) throw new Error(`${name} : il n'est pas attendu à ce hub.`);
+      if (r.in_shipment && r.shipment_id !== shipmentId) throw new Error(`${name} : déjà dans une autre expédition.`);
+    }
+  }
+  if (apply) await sql`UPDATE parcels SET shipment_id = ${shipmentId}, updated_at = NOW() WHERE id = ANY(${parcelIds}::uuid[])`;
+  return rows.map((r) => ({ id: r.id as string, tracking_number: (r.tracking_number as string) ?? null }));
+}
+
+export interface LateInvoiceOfParcel {
+  shipment_id: string;
+  parcel_id: string;
+  tracking_number: string | null;
+  invoice_id: string;
+  /** The invoice is already in the parcel's shipment. */
+  already_in: boolean;
+}
+
+/**
+ * Parcels put in a shipment without invoice that have an invoice now. Skipped
+ * when the invoice is already in another shipment (left to Supply Chain).
+ */
+export async function listLateInvoicesOfLooseParcels(): Promise<LateInvoiceOfParcel[]> {
+  await ensureDigiInvoicesSchema();
+  const sql = getDb();
+  const rows = await sql`
+    SELECT p.shipment_id, p.id AS parcel_id, p.tracking_number, i.id AS invoice_id,
+      (i.shipment_id IS NOT DISTINCT FROM p.shipment_id) AS already_in
+    FROM parcels p
+    JOIN shipments s ON s.id = p.shipment_id
+    JOIN parcel_invoices pi ON pi.parcel_id = p.id
+    JOIN digi_invoices i ON i.id = pi.invoice_id
+    WHERE NOT EXISTS (SELECT 1 FROM shipments o WHERE o.id = i.shipment_id AND o.id <> p.shipment_id)
+    ORDER BY p.shipment_id, p.tracking_number
+  `;
+  return (rows as any[]).map((r) => ({
+    shipment_id: r.shipment_id,
+    parcel_id: r.parcel_id,
+    tracking_number: r.tracking_number ?? null,
+    invoice_id: r.invoice_id,
+    already_in: r.already_in === true,
+  }));
+}
+
+/** Parcels of the invoices of a shipment, and its parcels without invoice (arrival check in Madagascar). */
 export async function listParcelsForShipment(shipmentId: string): Promise<ParcelRecord[]> {
   await ensureDigiInvoicesSchema();
   const sql = getDb();
@@ -1039,7 +1145,7 @@ export async function listParcelsForShipment(shipmentId: string): Promise<Parcel
      WHERE p.id IN (
        SELECT pi.parcel_id FROM parcel_invoices pi JOIN digi_invoices i ON i.id = pi.invoice_id
        WHERE i.shipment_id = $1
-     )
+     ) OR p.shipment_id = $1
      ORDER BY p.supplier_name NULLS LAST, p.tracking_number`,
     [shipmentId]
   );

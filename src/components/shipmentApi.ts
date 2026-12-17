@@ -35,6 +35,10 @@ export interface ReceivedArticle {
   invoice_id: string;
   invoice_ref: string | null;
   supplier: string | null;
+  /** Amazon order number of the invoice. */
+  amazon_order_ref: string | null;
+  /** Tracking numbers of the invoice's parcels. */
+  tracking_numbers: string[];
   position: number;
   name: string;
   quantity: number | null;
