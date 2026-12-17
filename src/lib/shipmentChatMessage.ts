@@ -3,7 +3,8 @@
  * confirmed: the other suppliers first (Fournisseur - N° colis - N° facture,
  * one line per invoice, "(N Colis)" when it has several parcels), then the
  * Amazon parcels (N° colis - N° commande Amazon - N° facture, one line per
- * parcel and invoice).
+ * parcel and invoice), then the parcels received without invoice
+ * (Fournisseur - N° colis).
  */
 
 export interface ChatMessageInvoice {
@@ -16,6 +17,8 @@ export interface ChatMessageInvoice {
 
 export interface ChatMessageParcel {
   tracking_number: string | null;
+  /** Shown for a parcel without invoice. */
+  supplier?: string | null;
   invoice_ids: string[];
 }
 
@@ -53,9 +56,14 @@ export function shipmentChatMessage(
     return own.map((p) => join([p.tracking_number, inv.amazon_order_ref, inv.ref]));
   });
 
+  const withoutInvoice = parcels
+    .filter((p) => p.invoice_ids.length === 0)
+    .map((p) => join([p.supplier, p.tracking_number || 'n° inconnu']));
+
   const bullets = (lines: string[]) => lines.map((l) => `• ${l}`).join('\n');
   const parts = [`Pour mémo, ci-après nos colis facturés ${destName} ce ${chatDate(date)}`];
   if (others.length > 0) parts.push(bullets(others));
   if (amazon.length > 0) parts.push(`\nCi-après les AMAZON :\n${bullets(amazon)}`);
+  if (withoutInvoice.length > 0) parts.push(`\nCi-après les colis sans facture :\n${bullets(withoutInvoice)}`);
   return parts.join('\n');
 }

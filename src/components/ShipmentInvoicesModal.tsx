@@ -5,9 +5,11 @@ import { invoiceBoxesLabel } from '../lib/parcelBoxes';
 import {
   DigiInvoice,
   GroupingResult,
+  Parcel,
   NotReceivedInvoice,
   addInvoicesToShipment,
   createShipmentFromInvoices,
+  fetchAllParcels,
   fetchDigiInvoices,
   fetchNextInternalRef,
   formatAmount,
@@ -54,6 +56,9 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
   const [shippingLine, setShippingLine] = useState('');
   const [weight, setWeight] = useState('');
   const [exception, setException] = useState<NotReceivedInvoice[] | null>(null);
+  /** Parcels received at the hub without invoice, in no shipment: they can go with the invoices. */
+  const [looseParcels, setLooseParcels] = useState<Parcel[]>([]);
+  const [selectedParcels, setSelectedParcels] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -61,7 +66,17 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
     fetchDigiInvoices()
       .then(setInvoices)
       .catch((err) => setError(err.message));
-  }, []);
+    const hubCode = mode === 'Air' ? 'ORLY' : 'ROUEN';
+    fetchAllParcels()
+      .then((d) =>
+        setLooseParcels(
+          d.parcels.filter(
+            (p) => p.invoices.length === 0 && p.status === 'received' && p.destination === hubCode && p.shipment_ids.length === 0
+          )
+        )
+      )
+      .catch(() => undefined);
+  }, [mode]);
 
   useEffect(() => {
     if (!isSea || shipment) return;
@@ -123,8 +138,10 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
 
   const submit = async (force: boolean, mixedDates = false) => {
     setError(null);
-    if (selectedInvoices.length === 0) {
-      setError('Cochez les factures de l\'expédition.');
+    const parcelIds = looseParcels.filter((p) => selectedParcels.has(p.id)).map((p) => p.id);
+    // A new shipment needs an invoice; an existing one can take parcels without invoice alone
+    if (selectedInvoices.length === 0 && (!shipment || parcelIds.length === 0)) {
+      setError(shipment ? 'Cochez les factures ou les colis sans facture à ajouter.' : 'Cochez les factures de l\'expédition.');
       return;
     }
     if (!shipment && isSea && !INTERNAL_REF_PATTERN.test(internalRef.trim())) {
@@ -143,7 +160,7 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
     try {
       const ids = selectedInvoices.map((i) => i.id);
       const result: GroupingResult = shipment
-        ? await addInvoicesToShipment(shipment.id, ids, force, mixedDates)
+        ? await addInvoicesToShipment(shipment.id, ids, force, mixedDates, parcelIds)
         : await createShipmentFromInvoices({
             mode,
             ref_fa_digi_nxt: refFa,
@@ -151,6 +168,7 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
             carrier,
             remarks,
             invoice_ids: ids,
+            parcel_ids: parcelIds,
             force,
             mixed_dates: mixedDates,
             ...(isSea
@@ -387,6 +405,39 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
           )}
         </div>
 
+        {looseParcels.length > 0 && (
+          <div className="mt-3 rounded-2xl border border-slate-200 dark:border-slate-700">
+            <div className="bg-slate-50 px-3 py-2 font-extrabold dark:bg-slate-800">
+              Colis reçus à {hub} sans facture
+              <span className="ml-2 font-semibold text-slate-500">
+                à ajouter si besoin : ils figurent dans le mémo Google Chat de la confirmation
+              </span>
+            </div>
+            <div className="max-h-40 overflow-y-auto">
+              {looseParcels.map((p) => (
+                <label key={p.id} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                  <input
+                    type="checkbox"
+                    checked={selectedParcels.has(p.id)}
+                    onChange={() =>
+                      setSelectedParcels((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(p.id)) next.delete(p.id);
+                        else next.add(p.id);
+                        return next;
+                      })
+                    }
+                    className="h-4 w-4 accent-[#623387]"
+                  />
+                  <span className="w-40 font-mono font-semibold">{p.tracking_number || '— (inconnu)'}</span>
+                  <span className="w-40">{p.supplier_name || '—'}</span>
+                  <span className="text-slate-500">{p.received_at ? `reçu le ${formatDate(p.received_at)}` : ''}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+
         {exception && (
           <div className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
             <div className="flex items-center gap-2 font-bold">
@@ -421,7 +472,10 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
 
         {!exception && (
           <div className="mt-5 flex items-center justify-between gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
-            <span className="text-slate-500">{selectedInvoices.length} facture(s) sélectionnée(s)</span>
+            <span className="text-slate-500">
+              {selectedInvoices.length} facture(s) sélectionnée(s)
+              {selectedParcels.size > 0 && ` · ${selectedParcels.size} colis sans facture`}
+            </span>
             <div className="flex gap-2">
               <button
                 onClick={onClose}
@@ -431,7 +485,7 @@ export const ShipmentInvoicesModal: React.FC<Props> = ({ mode, shipment, shipmen
               </button>
               <button
                 onClick={() => submit(false)}
-                disabled={saving || selectedInvoices.length === 0}
+                disabled={saving || (selectedInvoices.length === 0 && (!shipment || selectedParcels.size === 0))}
                 className="flex items-center gap-2 rounded-xl bg-[#623387] px-4 py-2 font-bold text-white hover:bg-[#522870] disabled:opacity-50"
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}

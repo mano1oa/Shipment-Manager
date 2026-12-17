@@ -18,7 +18,9 @@ interface Props {
 
 const articleMatches = (a: ReceivedArticle, query: string) => {
   const q = query.trim().toLowerCase();
-  return !q || [a.name, a.supplier, a.invoice_ref, a.ref_fa_digi_nxt, a.internal_ref].some((v) => v && v.toLowerCase().includes(q));
+  return !q || [a.name, a.supplier, a.invoice_ref, a.ref_fa_digi_nxt, a.internal_ref, a.amazon_order_ref, ...a.tracking_numbers].some(
+    (v) => v && v.toLowerCase().includes(q)
+  );
 };
 
 const STATE_FILTERS: { id: StateFilter; label: string }[] = [
@@ -133,7 +135,7 @@ export const ReceivedArticlesView: React.FC<Props> = ({ canEdit, onOpenShipment,
           onClick={() =>
             downloadCsv(
               'reception-madagascar',
-              ['Expédition', 'Mode', 'Récep Mada', 'Facture', 'Fournisseur', 'Article', 'Quantité facturée', 'Quantité reçue', 'Écart', 'Saisi par', 'Saisi le'],
+              ['Expédition', 'Mode', 'Récep Mada', 'Facture', 'Fournisseur', 'Commande Amazon', 'N° de suivi', 'Article', 'Quantité facturée', 'Quantité reçue', 'Écart', 'Saisi par', 'Saisi le'],
               groups.flat().map((a) => {
                 const gap = receivedGap(a);
                 return [
@@ -142,6 +144,8 @@ export const ReceivedArticlesView: React.FC<Props> = ({ canEdit, onOpenShipment,
                   a.mada_receipt_date ? formatDate(a.mada_receipt_date) : '',
                   a.invoice_ref,
                   a.supplier,
+                  a.amazon_order_ref,
+                  a.tracking_numbers.join(', '),
                   a.name,
                   a.quantity,
                   a.quantity_received,
@@ -167,7 +171,7 @@ export const ReceivedArticlesView: React.FC<Props> = ({ canEdit, onOpenShipment,
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Article, fournisseur, facture, Réf FA…"
+            placeholder="Article, fournisseur, facture, commande, n° de suivi…"
             className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2 text-xs focus:border-[#623387] focus:outline-none dark:border-slate-700 dark:bg-slate-950"
           />
         </div>
@@ -299,7 +303,16 @@ export const ReceivedArticlesView: React.FC<Props> = ({ canEdit, onOpenShipment,
                         <tr key={articleKey(a)} className="text-slate-700 dark:text-slate-200">
                           <td className="px-4 py-1.5">{a.name}</td>
                           <td className="px-2 py-1.5">{a.supplier || '—'}</td>
-                          <td className="px-2 py-1.5 text-slate-500">{a.invoice_ref || '—'}</td>
+                          <td className="px-2 py-1.5 text-slate-500">
+                            {a.invoice_ref || '—'}
+                            {/* Amazon: the order and tracking numbers, to find the parcel on arrival */}
+                            {a.amazon_order_ref && (
+                              <div className="font-mono text-[10px] text-slate-400">Cde {a.amazon_order_ref}</div>
+                            )}
+                            {a.amazon_order_ref && a.tracking_numbers.length > 0 && (
+                              <div className="font-mono text-[10px] text-slate-400">Suivi {a.tracking_numbers.join(', ')}</div>
+                            )}
+                          </td>
                           <td className="px-2 py-1.5 text-right font-semibold">{formatQuantity(a.quantity)}</td>
                           <td className="px-2 py-1.5 text-right">
                             <ReceivedQuantityInput article={a} canEdit={canEdit} onSaved={(q) => update(a, q)} />

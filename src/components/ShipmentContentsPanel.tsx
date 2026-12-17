@@ -26,6 +26,7 @@ import {
   formatQuantity,
   isInvoiceReceived,
   removeInvoiceFromShipment,
+  removeParcelFromShipment,
   setParcelStatus,
 } from './digiApi';
 import { PARCEL_STATUS_BADGES } from './InvoiceParcelsPanel';
@@ -190,6 +191,20 @@ export const ShipmentContentsPanel: React.FC<Props> = ({
     try {
       await removeInvoiceFromShipment(shipment.id, inv.id);
       onChanged();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRemoveParcel = async (p: Parcel) => {
+    if (!window.confirm(`Retirer le colis sans facture ${p.tracking_number || ''} de l'expédition ${shipmentLabel(shipment)} ?`)) return;
+    setBusy(p.id);
+    setError(null);
+    try {
+      await removeParcelFromShipment(shipment.id, p.id);
+      loadParcels();
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -374,7 +389,7 @@ export const ShipmentContentsPanel: React.FC<Props> = ({
                 <tr key={p.id}>
                   <td className="py-1.5 pr-2 font-mono font-semibold">{p.tracking_number || '— (inconnu)'}</td>
                   <td className="py-1.5 pr-2">{p.supplier_name || '—'}</td>
-                  <td className="py-1.5 pr-2 text-slate-500">{p.invoices.map((i) => i.ref || '—').join(', ')}</td>
+                  <td className="py-1.5 pr-2 text-slate-500">{p.invoices.map((i) => i.ref || '—').join(', ') || 'Sans facture'}</td>
                   <td className="py-1.5 pr-2">
                     <span
                       title={parcelStatusHint(p.status, p.destination, parcelPlace(p))}
@@ -384,6 +399,16 @@ export const ShipmentContentsPanel: React.FC<Props> = ({
                     </span>
                   </td>
                   <td className="py-1.5 text-right">
+                    {canChange && p.invoices.length === 0 && (
+                      <button
+                        onClick={() => handleRemoveParcel(p)}
+                        disabled={busy === p.id}
+                        title="Retirer ce colis sans facture de l'expédition"
+                        className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 dark:hover:bg-rose-950/40"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     {isSupplyChain && p.status === 'received' && (
                       <button
                         onClick={() => handleParcel(p, 'search')}

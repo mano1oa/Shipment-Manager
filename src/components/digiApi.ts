@@ -216,6 +216,8 @@ export const createShipmentFromInvoices = (input: {
   carrier: string;
   remarks: string;
   invoice_ids: string[];
+  /** Parcels received without invoice. */
+  parcel_ids?: string[];
   force: boolean;
   mixed_dates?: boolean;
   /** Sea: MAR/2026/014 (required). */
@@ -229,12 +231,23 @@ export const createShipmentFromInvoices = (input: {
 export const fetchNextInternalRef = () =>
   apiJson<{ internal_ref: string }>('/api/shipments/next-internal-ref').then((d) => d.internal_ref);
 
-export const addInvoicesToShipment = (shipmentId: string, invoiceIds: string[], force: boolean, mixedDates = false) =>
+export const addInvoicesToShipment = (
+  shipmentId: string,
+  invoiceIds: string[],
+  force: boolean,
+  mixedDates = false,
+  parcelIds: string[] = []
+) =>
   groupingRequest(`/api/shipments/${encodeURIComponent(shipmentId)}/invoices`, 'POST', {
     invoice_ids: invoiceIds,
+    parcel_ids: parcelIds,
     force,
     mixed_dates: mixedDates,
   });
+
+/** Takes a parcel received without invoice out of the shipment. */
+export const removeParcelFromShipment = (shipmentId: string, parcelId: string) =>
+  apiJson(`/api/shipments/${encodeURIComponent(shipmentId)}/parcels/${parcelId}`, { method: 'DELETE' });
 
 export const removeInvoiceFromShipment = (shipmentId: string, invoiceId: string) =>
   apiJson(`/api/shipments/${encodeURIComponent(shipmentId)}/invoices/${invoiceId}`, { method: 'DELETE' });

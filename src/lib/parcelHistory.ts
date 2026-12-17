@@ -188,6 +188,14 @@ export function buildParcelHistory(input: ParcelHistoryInput): ParcelHistoryEven
         autoLossLogged = true;
         push({ ...base, title: `Déclaré perdu avant ${hub}`, detail: 'Délai de réception dépassé', tone: 'danger' });
         break;
+      case 'AUTO_RECEIVE_REBILLED_PARCEL':
+        push({
+          ...base,
+          title: `Passé « Reçu à ${hub} » automatiquement`,
+          detail: `Facture de vente ${str(d.sale_move_ref) || ''} déjà présente`.replace('  ', ' '),
+          tone: 'success',
+        });
+        break;
       case 'RECEIVE_BOX': {
         // Box received then removed (status change): its photo is no longer on a box
         const photo = str(d.photo_id);

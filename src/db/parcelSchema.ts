@@ -73,6 +73,8 @@ export async function initParcelSchema(): Promise<void> {
   // Sea: positioning place (null = Rouen, France)
   await sql`ALTER TABLE parcels ADD COLUMN IF NOT EXISTS position_city VARCHAR(100);`;
   await sql`ALTER TABLE parcels ADD COLUMN IF NOT EXISTS position_country VARCHAR(100);`;
+  // Parcel received without invoice, put in a shipment by hand (the others follow their invoices)
+  await sql`ALTER TABLE parcels ADD COLUMN IF NOT EXISTS shipment_id VARCHAR(50);`;
   // Lost parcels already announced on Google Chat (daily summary)
   await sql`ALTER TABLE parcels ADD COLUMN IF NOT EXISTS loss_notified_at TIMESTAMPTZ;`;
 
