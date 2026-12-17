@@ -10,7 +10,7 @@
  *   MIRROR_API_KEY  sent as "Authorization: Bearer <key>"
  *
  * Contract:
- *   GET  /invoices/index    → { items: MirrorIndexEntry[] }
+ *   GET  /invoices/index?date=YYYY-MM-DD → { items: MirrorIndexEntry[] }
  *   POST /invoices/details  { ids: number[] } → { items: MirrorInvoice[] }
  */
 
@@ -131,9 +131,17 @@ async function call(path: string, body?: unknown): Promise<unknown[]> {
   return items;
 }
 
-/** Every invoice of the perimeter, cancelled ones included (light call). */
-export async function fetchInvoiceIndex(): Promise<MirrorIndexEntry[]> {
-  const items = await call('/invoices/index');
+/** Invoices are synced from this many days back (by Odoo create_date). */
+export const SYNC_WINDOW_DAYS = 7;
+
+/** Today minus SYNC_WINDOW_DAYS, as YYYY-MM-DD (UTC). */
+export function syncWindowStart(now: Date = new Date()): string {
+  return new Date(now.getTime() - SYNC_WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Invoices of the perimeter created since `sinceDate`, cancelled ones included (light call). */
+export async function fetchInvoiceIndex(sinceDate: string = syncWindowStart()): Promise<MirrorIndexEntry[]> {
+  const items = await call(`/invoices/index?date=${encodeURIComponent(sinceDate)}`);
   return items
     .map((raw: any) => ({
       odoo_move_id: Number(raw?.odoo_move_id),
